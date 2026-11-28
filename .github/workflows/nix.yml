@@ -1,0 +1,31 @@
+# Builds the Nix package on every push to main and pushes it to the
+# richard-better-cli-proxy-api Cachix cache, so machines installing it download
+# the build instead of compiling it.
+name: nix
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: cachix/install-nix-action@v31
+      - uses: cachix/cachix-action@v16
+        with:
+          name: richard-better-cli-proxy-api
+          # Empty on pull requests from forks, which then build without pushing.
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - run: nix build -L .#cli-proxy-api
+      - run: ./result/bin/cli-proxy-api -h
