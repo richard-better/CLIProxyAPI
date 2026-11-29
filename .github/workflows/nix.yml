@@ -1,6 +1,6 @@
-# Builds the Nix package on every push to main and pushes it to the
-# richard-better-cli-proxy-api Cachix cache, so machines installing it download
-# the build instead of compiling it.
+# Builds the Nix packages on every push to main and pushes them to the
+# richard-better-cli-proxy-api Cachix cache, so machines installing them download
+# the builds instead of compiling them.
 name: nix
 
 on:
@@ -29,3 +29,4 @@ jobs:
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
       - run: nix build -L .#cli-proxy-api
       - run: ./result/bin/cli-proxy-api -h
+      - run: nix build -L .#quota-share

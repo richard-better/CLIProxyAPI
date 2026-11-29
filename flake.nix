@@ -18,6 +18,7 @@
     {
       packages = forAllSystems (pkgs: rec {
         cli-proxy-api = pkgs.callPackage ./nix/package.nix { inherit self; };
+        quota-share = pkgs.callPackage ./nix/quota-share.nix { };
         default = cli-proxy-api;
       });
 
