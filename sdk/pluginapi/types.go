@@ -662,6 +662,11 @@ type SchedulerPickResponse struct {
 	RejectReason string
 	// RejectCode is an optional machine-readable error code for the rejection (defaults to "auth_unavailable").
 	RejectCode string
+	// RejectStatusCode is an optional HTTP status for the rejection, for example 429 when a
+	// caller used up a plugin-enforced limit. Values outside 400-599 are ignored.
+	RejectStatusCode int
+	// RejectRetryAfterSeconds optionally tells the caller when to retry a rejected request.
+	RejectRetryAfterSeconds int
 	// ExcludeCandidates optionally lists auth IDs to exclude for the current selection pass
 	// when the scheduler declines handling (Handled: false) or delegates to a built-in scheduler.
 	ExcludeCandidates []string
@@ -682,6 +687,10 @@ func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 		AltRejectReason      *string         `json:"reject_reason"`
 		RejectCode           *string         `json:"RejectCode"`
 		AltRejectCode        *string         `json:"reject_code"`
+		RejectStatusCode     *int            `json:"RejectStatusCode"`
+		AltRejectStatusCode  *int            `json:"reject_status_code"`
+		RejectRetryAfter     *int            `json:"RejectRetryAfterSeconds"`
+		AltRejectRetryAfter  *int            `json:"reject_retry_after_seconds"`
 		ExcludeCandidates    json.RawMessage `json:"ExcludeCandidates"`
 		AltExcludeCandidates json.RawMessage `json:"exclude_candidates"`
 	}
@@ -718,6 +727,16 @@ func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 		r.RejectCode = *raw.RejectCode
 	} else if raw.AltRejectCode != nil {
 		r.RejectCode = *raw.AltRejectCode
+	}
+	if raw.RejectStatusCode != nil {
+		r.RejectStatusCode = *raw.RejectStatusCode
+	} else if raw.AltRejectStatusCode != nil {
+		r.RejectStatusCode = *raw.AltRejectStatusCode
+	}
+	if raw.RejectRetryAfter != nil {
+		r.RejectRetryAfterSeconds = *raw.RejectRetryAfter
+	} else if raw.AltRejectRetryAfter != nil {
+		r.RejectRetryAfterSeconds = *raw.AltRejectRetryAfter
 	}
 	if len(raw.ExcludeCandidates) > 0 {
 		excluded, errExclude := parseExcludeCandidatesJSON(raw.ExcludeCandidates)

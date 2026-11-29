@@ -1468,7 +1468,12 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 		if rejectMessage == "" {
 			rejectMessage = "scheduler rejected candidate selection"
 		}
-		return nil, true, nil, wrapSchedulerRejectError(&Error{Code: rejectCode, Message: rejectMessage})
+		var rejectErr error = &Error{Code: rejectCode, Message: rejectMessage, HTTPStatus: resp.RejectStatusCode}
+		if resp.RejectRetryAfterSeconds > 0 {
+			retryAfter := time.Duration(resp.RejectRetryAfterSeconds) * time.Second
+			rejectErr = withTrustedRetryAfter(rejectErr, &retryAfter)
+		}
+		return nil, true, nil, wrapSchedulerRejectError(rejectErr)
 	}
 	if selected := pickSchedulerAuthByID(candidates, resp.AuthID); selected != nil {
 		keepSelectionID = true

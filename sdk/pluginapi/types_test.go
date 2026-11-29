@@ -522,6 +522,21 @@ func TestSchedulerPickResponseUnmarshalJSONCompatibility(t *testing.T) {
 	}
 }
 
+func TestSchedulerPickResponseUnmarshalJSONRejectStatusAndRetryAfter(t *testing.T) {
+	for _, payload := range []string{
+		`{"handled":true,"reject":true,"reject_status_code":429,"reject_retry_after_seconds":60}`,
+		`{"Handled":true,"Reject":true,"RejectStatusCode":429,"RejectRetryAfterSeconds":60}`,
+	} {
+		var resp SchedulerPickResponse
+		if errUnmarshal := json.Unmarshal([]byte(payload), &resp); errUnmarshal != nil {
+			t.Fatalf("json.Unmarshal(%s) error = %v", payload, errUnmarshal)
+		}
+		if resp.RejectStatusCode != 429 || resp.RejectRetryAfterSeconds != 60 {
+			t.Fatalf("json.Unmarshal(%s) = %+v, want status 429 and retry 60", payload, resp)
+		}
+	}
+}
+
 func TestSchedulerPickResponseUnmarshalJSONOverwritesExistingFields(t *testing.T) {
 	// Verify that explicit false, empty string, or empty slice in incoming JSON correctly overwrites pre-existing values.
 	resp := SchedulerPickResponse{

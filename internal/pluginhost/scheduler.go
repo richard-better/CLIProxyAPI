@@ -362,6 +362,12 @@ func normalizeSchedulerResponse(resp pluginapi.SchedulerPickResponse, req plugin
 		if resp.RejectReason == "" {
 			resp.RejectReason = "scheduler rejected candidate selection"
 		}
+		if resp.RejectStatusCode < 400 || resp.RejectStatusCode > 599 {
+			resp.RejectStatusCode = 0
+		}
+		if resp.RejectRetryAfterSeconds < 0 {
+			resp.RejectRetryAfterSeconds = 0
+		}
 		resp.ExcludeCandidates = nil
 		return resp, true, ""
 	}

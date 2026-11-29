@@ -2543,6 +2543,39 @@ func TestManagerPluginSchedulerTerminalRejection(t *testing.T) {
 	}
 }
 
+func TestManagerPluginSchedulerRejectionCarriesStatusAndRetryAfter(t *testing.T) {
+	manager := NewManager(nil, &FillFirstSelector{}, nil)
+	manager.executors["gemini"] = schedulerTestExecutor{}
+	if _, errRegister := manager.Register(context.Background(), &Auth{ID: "auth-a", Provider: "gemini"}); errRegister != nil {
+		t.Fatalf("Register(auth-a) error = %v", errRegister)
+	}
+	manager.SetPluginScheduler(&fakePluginScheduler{handled: true, resp: pluginapi.SchedulerPickResponse{
+		Handled:                 true,
+		Reject:                  true,
+		RejectCode:              "quota_share_exhausted",
+		RejectReason:            "used its share",
+		RejectStatusCode:        http.StatusTooManyRequests,
+		RejectRetryAfterSeconds: 3600,
+	}})
+
+	_, errSelect := manager.SelectAuth(context.Background(), "gemini", "", cliproxyexecutor.Options{})
+	var status interface{ StatusCode() int }
+	if !errors.As(errSelect, &status) || status.StatusCode() != http.StatusTooManyRequests {
+		t.Fatalf("SelectAuth() error = %v, want status 429", errSelect)
+	}
+	var retry interface{ RetryAfter() *time.Duration }
+	if !errors.As(errSelect, &retry) || retry.RetryAfter() == nil {
+		t.Fatalf("SelectAuth() error = %v, want a retry-after", errSelect)
+	}
+	if got := *retry.RetryAfter(); got <= 59*time.Minute || got > time.Hour {
+		t.Fatalf("RetryAfter() = %v, want about 1h", got)
+	}
+	var authErr *Error
+	if !errors.As(errSelect, &authErr) || authErr.Code != "quota_share_exhausted" {
+		t.Fatalf("SelectAuth() error = %v, want code quota_share_exhausted", errSelect)
+	}
+}
+
 func TestManagerPluginSchedulerUnhandledWithRejectFlagFallsBack(t *testing.T) {
 	manager := NewManager(nil, &FillFirstSelector{}, nil)
 	manager.executors["gemini"] = schedulerTestExecutor{}
