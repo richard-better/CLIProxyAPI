@@ -7,30 +7,36 @@ without letting the other person use all of it.
 ## How it charges a key
 
 Claude and Codex report each window's total utilization on every response, in whole
-percent. That total also moves with use outside the proxy, so the plugin never charges a
-key with what the total did. It charges the key with its own tokens times a learned rate.
+percent. The plugin charges keys with the growth those readings show, not with estimates
+from token counts.
 
+- **Gaps.** Consecutive readings cut a window cycle into gaps. A request runs from the
+  last reading taken before it started to the first reading taken `settle_seconds` after
+  it finished: upstream counted it somewhere in between.
+- **Measured.** Runs of gaps where proxy requests kept running form measured intervals.
+  Each interval's growth is split between its requests by cost. Readings are rounded, so a
+  share is off by at most one percent per interval, and long busy stretches make one
+  interval.
+- **Outside.** A gap no proxy request runs through grew from use outside the proxy, such
+  as the Claude app. Nobody is charged for it.
+- **Estimated.** A gap with an idle stretch longer than `max_idle_seconds` may hold
+  outside use too. That happens after the last request of a session, when the next reading
+  comes hours later. The requests in such a gap are charged their cost times the window's
+  rate, at most the gap's growth together. The rate is the measured growth per cost unit,
+  over this cycle and the last `lookback_days`. Requests no reading covers yet are charged
+  at the rate too.
 - **Cost.** Each request's tokens are weighted at list-price ratios: cached reads 0.1,
   cache writes 1.25 and output 5 (Claude) or 8 (others) input tokens. Then they are
   scaled by a model weight (`model_weights`, default opus 5, sonnet 3, haiku 1, others 1).
-- **Rate.** For two readings A and B of a window, the requests that started after A
-  finished and finished `settle_seconds` before B started are certainly in the change B-A.
-  Outside use only adds to the change, and rounding adds at most one percent. So
-  `(B - A + 1%) / cost` is an upper bound of the true percent per cost unit. The plugin
-  keeps the smallest bound seen in the last `lookback_days`. That bound reaches the true
-  rate whenever the proxy is the only user of the subscription for a while. Otherwise it
-  overcharges the limited key rather than undercharging it.
-- **Calibration.** A pair only counts once its change spans `min_calibration_steps`
-  percent (default 5), so rounding inflates the rate by at most 20%. Until then, the
-  window is uncalibrated and does not limit the key. The key's own use moves the window,
-  so calibration finishes early in its use.
-- **Share.** A key's share of a window cycle is its cost since the cycle started times
-  the rate. When the share reaches the cap on every account that could serve a request,
-  the request fails with `429` and a `Retry-After` until the window resets. While another
-  account still has room, the plugin only steers the key away from the exhausted one.
+  Costs only split growth between requests in the same interval, and set the rate.
 
-Model weights are an approximation. If the limited key uses a model whose real price
-ratio differs from its weight, its share is off by that ratio.
+When a key's share reaches its cap on every account that could serve a request, the
+request fails with `429` and a `Retry-After` until the window resets. While another
+account still has room, the plugin only steers the key away from the exhausted one.
+
+**Send your own use through the proxy too.** The plugin can only split growth between
+the requests it sees. Use from clients that bypass the proxy lands in intervals with
+limited keys' requests whenever the two overlap, and is charged to them.
 
 ## Configuration
 
@@ -52,14 +58,14 @@ plugins:
       # status_file: ~/.local/state/cli-proxy-api-quota-share/status.json
       # lookback_days: 14
       # settle_seconds: 30
-      # min_calibration_steps: 5
+      # max_idle_seconds: 300
       # model_weights: { opus: 5, sonnet: 3, haiku: 1 }
       # debug: false # log a summary of every usage record, without keys
 ```
 
 The state and status files default to `$XDG_STATE_HOME/cli-proxy-api-quota-share/`. Keep
 them out of the proxy's auth directory, which treats every JSON file there as a credential.
-`status.json` shows each key's share, cap and calibration per account window.
+`status.json` shows each key's share per account window: measured, estimated, the cap,\nand the growth from use outside the proxy.
 
 ## Build
 

@@ -8,58 +8,71 @@ import (
 	"time"
 )
 
-// sim models one account whose real usage rate is known, so tests can compare the
-// ledger's estimates with the truth.
+// sim models one account whose true usage is known, so tests can compare the ledger's
+// shares with the truth. Upstream counts a request when it finishes, reports the
+// utilization rounded down to the quantum, and takes the reading when the request starts.
 type sim struct {
-	t        *testing.T
-	ledger   *Ledger
-	rate     float64 // true percentage points per cost unit
-	quantum  float64
-	resetAt  int64
-	used     float64 // true utilization
-	now      time.Time
-	herTruth float64 // true percentage points used by the limited key
+	t       *testing.T
+	ledger  *Ledger
+	rate    float64 // true percentage points per cost unit
+	resetAt int64
+	used    float64 // true utilization
+	outside float64 // true use outside the proxy
+	truth   map[string]float64
+	now     time.Time
 }
 
-func newSim(t *testing.T, rate float64) *sim {
+func newSim(t *testing.T) *sim {
 	start := time.Unix(1_800_000_000, 0)
 	return &sim{
 		t:       t,
-		ledger:  New(Settings{Lookback: 14 * 24 * time.Hour, Settle: 30 * time.Second, MinSteps: 5}, nil),
-		rate:    rate,
-		quantum: 1,
+		ledger:  New(Settings{Lookback: 14 * 24 * time.Hour, Settle: 30 * time.Second, MaxIdle: 5 * time.Minute}, nil),
+		rate:    0.0001,
 		resetAt: start.Add(7 * 24 * time.Hour).Unix(),
+		truth:   map[string]float64{},
 		now:     start,
 	}
 }
 
-// request runs a proxy request. Upstream reports utilization at the start of the
-// response, before counting the request itself, and rounds it down to the quantum.
-func (s *sim) request(key string, cost float64, duration time.Duration) {
-	start := s.now
-	reported := math.Floor(s.used/s.quantum) * s.quantum
-	s.now = s.now.Add(duration)
-	s.used += cost * s.rate
-	if key != "" {
-		s.herTruth += cost * s.rate
-	}
+func (s *sim) record(key string, cost float64, start, end time.Time) {
 	s.ledger.Record(Usage{
 		Auth:  "claude-account",
 		Key:   key,
 		Start: start,
-		End:   s.now,
+		End:   end,
 		Cost:  cost,
 		Windows: []Window{{
-			Name: "7d", Percent: reported, Quantum: s.quantum, ResetAt: s.resetAt, Length: 7 * 24 * time.Hour,
+			Name: "7d", Percent: math.Floor(s.used), Quantum: 1, ResetAt: s.resetAt, Length: 7 * 24 * time.Hour,
 		}},
+	})
+}
+
+// request runs a proxy request, then waits a minute.
+func (s *sim) request(key string, cost float64) {
+	start := s.now
+	reported := math.Floor(s.used)
+	s.now = s.now.Add(20 * time.Second)
+	s.used += cost * s.rate
+	s.truth[key] += cost * s.rate
+	s.ledger.Record(Usage{
+		Auth: "claude-account", Key: key, Start: start, End: s.now, Cost: cost,
+		Windows: []Window{{Name: "7d", Percent: reported, Quantum: 1, ResetAt: s.resetAt, Length: 7 * 24 * time.Hour}},
 	})
 	s.now = s.now.Add(time.Minute)
 }
 
-// outside spends usage outside the proxy, which only shows up in later readings.
-func (s *sim) outside(percent float64) {
+// session runs requests that alternate between keys.
+func (s *sim) session(random *rand.Rand, count int, keys ...string) {
+	for i := 0; i < count; i++ {
+		s.request(keys[i%len(keys)], 2000+random.Float64()*4000)
+	}
+}
+
+// away spends time with use outside the proxy, which shows up in later readings only.
+func (s *sim) away(d time.Duration, percent float64) {
 	s.used += percent
-	s.now = s.now.Add(time.Minute)
+	s.outside += percent
+	s.now = s.now.Add(d)
 }
 
 func (s *sim) share(key string) Share {
@@ -70,118 +83,139 @@ func (s *sim) share(key string) Share {
 	return shares[0]
 }
 
-func TestRateIsAnUpperBoundThatConverges(t *testing.T) {
-	s := newSim(t, 0.0001)
-	random := rand.New(rand.NewSource(1))
-	// Busy hours with heavy outside use, then a quiet stretch where only the proxy runs.
-	for hour := 0; hour < 20; hour++ {
-		for i := 0; i < 10; i++ {
-			s.request("", 2000+random.Float64()*4000, 20*time.Second)
-			s.outside(0.3)
-		}
-	}
-	for i := 0; i < 300; i++ {
-		s.request("", 2000+random.Float64()*4000, 20*time.Second)
-	}
-	rate := s.ledger.Rate("claude-account", "7d", s.now)
-	if rate < s.rate {
-		t.Fatalf("rate %.8f is below the true rate %.8f", rate, s.rate)
-	}
-	if rate > s.rate*1.05 {
-		t.Fatalf("rate %.8f is more than 5%% above the true rate %.8f", rate, s.rate)
+func within(t *testing.T, what string, got, want, tolerance float64) {
+	t.Helper()
+	if math.Abs(got-want) > tolerance {
+		t.Fatalf("%s = %.2f, want %.2f within %.2f", what, got, want, tolerance)
 	}
 }
 
-func TestOutsideUseIsNotChargedToTheLimitedKey(t *testing.T) {
-	s := newSim(t, 0.0001)
+func TestSharedUseIsSplitByCost(t *testing.T) {
+	s := newSim(t)
+	s.session(rand.New(rand.NewSource(1)), 200, "", "her")
+	share := s.share("her")
+	within(t, "her share", share.Percent, s.truth["her"], 1)
+	within(t, "outside", share.Outside, 0, 1)
+}
+
+func TestOutsideUseBetweenSessionsIsNotCharged(t *testing.T) {
+	s := newSim(t)
 	random := rand.New(rand.NewSource(2))
-	for i := 0; i < 400; i++ {
-		s.request("", 2000+random.Float64()*4000, 20*time.Second)
+	for day := 0; day < 3; day++ {
+		s.session(random, 30, "her")
+		s.away(2*time.Hour, 6)
+		s.session(random, 30, "")
+		s.away(10*time.Hour, 4)
 	}
-	for i := 0; i < 100; i++ {
-		s.request("her", 3000, 20*time.Second)
-		// Richard uses the subscription heavily outside the proxy at the same time.
-		s.outside(0.2)
-	}
-	share := s.share("her")
-	if !share.Calibrated {
-		t.Fatal("share is not calibrated")
-	}
-	if share.Percent < s.herTruth {
-		t.Fatalf("share %.2f%% is below her true use %.2f%%", share.Percent, s.herTruth)
-	}
-	if share.Percent > s.herTruth*1.1 {
-		t.Fatalf("share %.2f%% is more than 10%% above her true use %.2f%%; outside use leaked in", share.Percent, s.herTruth)
-	}
-	if share.Total < 45 {
-		t.Fatalf("total %.0f%% should include the outside use", share.Total)
+	// A last request reads the window after the final stretch away.
+	s.request("", 3000)
+	her := s.share("her")
+	within(t, "her share", her.Percent, s.truth["her"], 1.5)
+	within(t, "outside", her.Outside, s.outside, 2)
+	if want := math.Floor(s.used - 3000*s.rate); her.Total != want {
+		t.Fatalf("total = %.0f, want %.0f", her.Total, want)
 	}
 }
 
-func TestWithoutQuietTimeTheKeyIsOverchargedNotUndercharged(t *testing.T) {
-	s := newSim(t, 0.0001)
-	for i := 0; i < 200; i++ {
-		s.request("her", 3000, 20*time.Second)
-		s.outside(0.1)
+func TestOutsideUseRightAfterHerSessionIsNotCharged(t *testing.T) {
+	s := newSim(t)
+	random := rand.New(rand.NewSource(3))
+	s.session(random, 100, "")
+	s.request("her", 5000)
+	// The next reading comes hours later, after heavy use outside the proxy.
+	s.away(6*time.Hour, 20)
+	s.request("", 3000)
+	her := s.share("her")
+	if !her.Calibrated {
+		t.Fatal("the window should have a rate")
 	}
-	share := s.share("her")
-	if share.Percent < s.herTruth {
-		t.Fatalf("share %.2f%% is below her true use %.2f%%", share.Percent, s.herTruth)
+	within(t, "her share", her.Percent, s.truth["her"], 0.2)
+	if her.Measured != 0 {
+		t.Fatalf("measured %.2f across a 6 hour idle stretch", her.Measured)
 	}
 }
 
-func TestSmallDeltasDoNotCalibrate(t *testing.T) {
-	s := newSim(t, 0.0001)
-	// 40 requests of 1000 units use 4% of the window, below the 5 steps a rate needs.
-	for i := 0; i < 40; i++ {
-		s.request("her", 1000, 20*time.Second)
+// The readings that once blocked her at 62% of a window that stood at 51%: one request of
+// hers, one of Richard's a quarter hour later, then nothing through the proxy for 11 hours
+// while Richard used the account directly.
+func TestSparseReadingsDoNotPinOutsideUseOnHer(t *testing.T) {
+	s := newSim(t)
+	at := func(clock string) time.Time {
+		parsed, err := time.Parse("2006-01-02 15:04", clock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return parsed
 	}
-	if share := s.share("her"); share.Calibrated {
-		t.Fatalf("calibrated on a 4-step delta: %+v", share)
+	s.resetAt = at("2026-12-01 01:00").Unix()
+	s.used = 32
+	s.record("her", 300_000, at("2026-11-29 21:14"), at("2026-11-29 21:15"))
+	s.used = 36
+	s.record("", 200_000, at("2026-11-29 21:30"), at("2026-11-29 21:31"))
+	s.used = 51
+	s.record("her", 317_000, at("2026-11-30 08:15"), at("2026-11-30 08:16"))
+	her := s.ledger.Shares("her", "claude-account", at("2026-11-30 08:17"))[0]
+	if her.Percent > 4 {
+		t.Fatalf("share = %.2f%%, want at most the 4%% the window grew around her request", her.Percent)
 	}
-	if exhausted := s.ledger.Exhausted("her", "claude-account", s.now, func(string) float64 { return 1 }); len(exhausted) > 0 {
-		t.Fatal("an uncalibrated window must not block")
+	if exhausted := s.ledger.Exhausted("her", "claude-account", at("2026-11-30 08:17"), func(string) float64 { return 25 }); len(exhausted) > 0 {
+		t.Fatalf("blocked: %+v", exhausted)
+	}
+}
+
+func TestChargesNeverExceedTheWindow(t *testing.T) {
+	for seed := int64(0); seed < 20; seed++ {
+		s := newSim(t)
+		random := rand.New(rand.NewSource(seed))
+		for step := 0; step < 40; step++ {
+			switch random.Intn(3) {
+			case 0:
+				s.session(random, 1+random.Intn(20), "her")
+			case 1:
+				s.session(random, 1+random.Intn(20), "", "her")
+			default:
+				s.away(time.Duration(random.Intn(180))*time.Minute, random.Float64()*3)
+			}
+		}
+		her, richard := s.share("her"), s.share("")
+		if her.Percent+richard.Percent > her.Total+1 {
+			t.Fatalf("seed %d: shares %.2f + %.2f exceed the window's %.0f", seed, her.Percent, richard.Percent, her.Total)
+		}
+		within(t, "her share", her.Percent, s.truth["her"], 3)
 	}
 }
 
 func TestExhaustedAtCap(t *testing.T) {
-	s := newSim(t, 0.0001)
-	for i := 0; i < 300; i++ {
-		s.request("", 4000, 20*time.Second)
-	}
+	s := newSim(t)
+	random := rand.New(rand.NewSource(4))
+	s.session(random, 100, "")
 	capFor := func(string) float64 { return 5 }
 	for i := 0; i < 200; i++ {
 		if exhausted := s.ledger.Exhausted("her", "claude-account", s.now, capFor); len(exhausted) > 0 {
-			if s.herTruth < 4.5 {
-				t.Fatalf("blocked at a true use of %.2f%%, cap 5%%", s.herTruth)
-			}
+			within(t, "her true use when blocked", s.truth["her"], 5, 1)
 			return
 		}
-		s.request("her", 3000, 20*time.Second)
+		s.request("her", 3000)
 	}
-	t.Fatalf("never blocked; true use %.2f%%", s.herTruth)
+	t.Fatalf("never blocked; true use %.2f%%", s.truth["her"])
 }
 
-func TestNewCycleResetsTheShare(t *testing.T) {
-	s := newSim(t, 0.0001)
-	for i := 0; i < 50; i++ {
-		s.request("", 4000, 20*time.Second)
-		s.request("her", 4000, 20*time.Second)
-	}
+func TestNewCycleResetsTheShareAndKeepsTheRate(t *testing.T) {
+	s := newSim(t)
+	s.session(rand.New(rand.NewSource(5)), 100, "", "her")
 	if s.share("her").Percent == 0 {
 		t.Fatal("share is zero before the reset")
 	}
 	s.now = time.Unix(s.resetAt, 0).Add(time.Minute)
 	s.resetAt += 7 * 24 * 3600
 	s.used = 0
-	s.request("", 4000, 20*time.Second)
+	// No reading covers this request yet, so it is charged at the rate of the last cycle.
+	s.request("her", 4000)
 	share := s.share("her")
-	if share.Percent != 0 {
-		t.Fatalf("share after reset = %.2f%%, want 0", share.Percent)
-	}
 	if !share.Calibrated {
-		t.Fatal("the rate learned in the last cycle should carry over")
+		t.Fatal("the rate measured in the last cycle should carry over")
 	}
+	within(t, "her share after the reset", share.Percent, 4000*s.rate, 0.1)
 }
 
 func TestAccountsWithoutWindowsAreIgnored(t *testing.T) {

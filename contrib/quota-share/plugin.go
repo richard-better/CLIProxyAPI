@@ -31,13 +31,13 @@ type keyConfig struct {
 }
 
 type pluginConfig struct {
-	StateFile     string             `yaml:"state_file"`
-	StatusFile    string             `yaml:"status_file"`
-	LookbackDays  float64            `yaml:"lookback_days"`
-	SettleSeconds float64            `yaml:"settle_seconds"`
-	MinSteps      float64            `yaml:"min_calibration_steps"`
-	ModelWeights  map[string]float64 `yaml:"model_weights"`
-	Keys          []keyConfig        `yaml:"keys"`
+	StateFile      string             `yaml:"state_file"`
+	StatusFile     string             `yaml:"status_file"`
+	LookbackDays   float64            `yaml:"lookback_days"`
+	SettleSeconds  float64            `yaml:"settle_seconds"`
+	MaxIdleSeconds float64            `yaml:"max_idle_seconds"`
+	ModelWeights   map[string]float64 `yaml:"model_weights"`
+	Keys           []keyConfig        `yaml:"keys"`
 	// Debug logs a summary of every usage record, without client keys.
 	Debug bool `yaml:"debug"`
 }
@@ -65,8 +65,8 @@ func parseConfig(raw []byte) (pluginConfig, error) {
 	} else if cfg.SettleSeconds == 0 {
 		cfg.SettleSeconds = 30
 	}
-	if cfg.MinSteps <= 0 {
-		cfg.MinSteps = 5
+	if cfg.MaxIdleSeconds <= 0 {
+		cfg.MaxIdleSeconds = 300
 	}
 	if cfg.ModelWeights == nil {
 		cfg.ModelWeights = ledger.DefaultModelWeights
@@ -148,17 +148,22 @@ func (p *plugin) configure(raw []byte) error {
 	var state *ledger.State
 	if stateFileChanged {
 		loaded, errLoad := loadState(cfg.StateFile)
-		if errLoad != nil {
+		switch {
+		case errLoad != nil:
 			log.Printf("quota-share: starting with an empty ledger: %v", errLoad)
+		case loaded != nil && loaded.Version != ledger.StateVersion:
+			log.Printf("quota-share: starting with an empty ledger: %s has state version %d, want %d",
+				cfg.StateFile, loaded.Version, ledger.StateVersion)
+		default:
+			state = loaded
 		}
-		state = loaded
 	} else {
 		state = p.ledger.State()
 	}
 	p.ledger = ledger.New(ledger.Settings{
 		Lookback: time.Duration(cfg.LookbackDays * float64(24*time.Hour)),
 		Settle:   time.Duration(cfg.SettleSeconds * float64(time.Second)),
-		MinSteps: cfg.MinSteps,
+		MaxIdle:  time.Duration(cfg.MaxIdleSeconds * float64(time.Second)),
 	}, state)
 	return nil
 }
@@ -271,7 +276,10 @@ type ShareStatus struct {
 	Window     string    `json:"window"`
 	Percent    float64   `json:"percent"`
 	Cap        *float64  `json:"cap,omitempty"`
+	Measured   float64   `json:"measured_percent"`
+	Estimated  float64   `json:"estimated_percent"`
 	Total      float64   `json:"window_total_percent"`
+	Outside    float64   `json:"outside_proxy_percent"`
 	Calibrated bool      `json:"calibrated"`
 	ResetsAt   time.Time `json:"resets_at"`
 }
@@ -286,8 +294,11 @@ func (p *plugin) status() Status {
 				entry := ShareStatus{
 					Account:    auth,
 					Window:     share.Window,
-					Percent:    math.Round(share.Percent*100) / 100,
+					Percent:    round2(share.Percent),
+					Measured:   round2(share.Measured),
+					Estimated:  round2(share.Estimated),
 					Total:      share.Total,
+					Outside:    round2(share.Outside),
 					Calibrated: share.Calibrated,
 					ResetsAt:   share.ResetAt.UTC(),
 				}
@@ -301,6 +312,8 @@ func (p *plugin) status() Status {
 	}
 	return status
 }
+
+func round2(value float64) float64 { return math.Round(value*100) / 100 }
 
 // flush writes the state and status files when the ledger changed.
 func (p *plugin) flush() {

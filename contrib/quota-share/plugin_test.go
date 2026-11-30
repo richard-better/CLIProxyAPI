@@ -81,7 +81,7 @@ func TestPluginBlocksTheKeyAtItsCapAndNobodyElse(t *testing.T) {
 		run("sk-her")
 	}
 	// Each of her requests uses 0.1%, so a 5% cap allows about 50 requests.
-	if blockedAfter < 45 || blockedAfter > 50 {
+	if blockedAfter < 45 || blockedAfter > 52 {
 		t.Fatalf("blocked after %d requests, want about 50", blockedAfter)
 	}
 	if resp := pickFor(p, "sk-richard"); resp.Reject || len(resp.ExcludeCandidates) > 0 {

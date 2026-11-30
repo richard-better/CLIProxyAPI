@@ -1,25 +1,21 @@
-// Package ledger estimates how much of a subscription's usage windows each limited
-// client key has consumed, and decides when a key has used up its share.
+// Package ledger works out how much of each subscription window every client key used,
+// from the window utilization that upstream reports on its responses.
 //
-// Upstream responses report each window's total utilization, which also moves with use
-// outside the proxy. So the ledger never charges a key with observed deltas. It charges
-// a key with its own cost-weighted tokens times a learned rate (percentage points per
-// cost unit) for each account window.
-//
-// The rate comes from pairs of readings A and B in one window cycle. The requests that
-// started after A completed and completed before B started are certainly inside the
-// delta B-A. Outside usage only adds to the delta, and rounding is at most one quantum,
-// so (B-A+quantum)/cost is an upper bound of the true rate. The ledger uses the smallest
-// such bound seen recently: it converges to the true rate whenever the proxy is the only
-// user for a while, and otherwise errs towards charging limited keys more. Only pairs whose
-// delta spans MinSteps quanta count, so rounding inflates the bound by at most 1/MinSteps.
+// Each response reports a window's total utilization, so consecutive readings show how
+// much the window grew in between. The ledger charges that growth to the proxy requests
+// that caused it, split by their cost-weighted tokens. Growth while no proxy request was
+// running came from use outside the proxy, and is charged to nobody. See attribute for
+// the rules.
 package ledger
 
 import (
-	"math"
 	"sort"
+	"strconv"
 	"time"
 )
+
+// StateVersion is the version of State this package reads and writes.
+const StateVersion = 2
 
 // Usage is one finished upstream request.
 type Usage struct {
@@ -37,22 +33,23 @@ type Usage struct {
 
 // Settings tune the ledger.
 type Settings struct {
-	// Lookback is how long requests and rate estimates are kept.
+	// Lookback is how long ended cycles keep counting towards a window's rate.
 	Lookback time.Duration
-	// Settle is how long upstream may take to count a finished request. A request only
-	// counts towards a delta when it finished this long before the later reading.
+	// Settle is how long upstream may take to count a finished request.
 	Settle time.Duration
-	// MinSteps is the smallest delta, in quanta, that calibrates a rate. Until a window has
-	// such a pair it is uncalibrated and limits nothing.
-	MinSteps float64
+	// MaxIdle is the longest stretch without a proxy request that a measured interval may
+	// contain. Growth over a longer idle stretch may be use outside the proxy, so the
+	// requests around it are charged at the window's rate instead.
+	MaxIdle time.Duration
 }
 
 // State is the ledger's persisted state. Times are Unix milliseconds.
 type State struct {
+	Version  int                 `json:"version"`
 	Accounts map[string]*Account `json:"accounts"`
 }
 
-// Account holds one upstream account's windows and recent requests.
+// Account holds one upstream account's windows and the requests of its current cycles.
 type Account struct {
 	Windows  map[string]*WindowState `json:"windows"`
 	Requests []Request               `json:"requests"`
@@ -70,38 +67,43 @@ type Request struct {
 type WindowState struct {
 	LengthSeconds int64            `json:"length_seconds"`
 	Cycles        map[int64]*Cycle `json:"cycles"`
+	// History holds the measured totals of ended cycles, for the window's rate.
+	History []Measurement `json:"history,omitempty"`
 }
 
 // Cycle is one reset period of a window, identified by its reset time.
 type Cycle struct {
-	Quantum float64 `json:"quantum"`
-	// Readings keeps the earliest reading of each utilization value. A later reading with
-	// the same value has a shorter interval to any later reading and the same delta, so it
-	// never gives a tighter bound.
+	Quantum  float64   `json:"quantum"`
 	Readings []Reading `json:"readings"`
-	// Latest is the most recently reported utilization.
-	Latest float64 `json:"latest"`
-	// Rate is the smallest rate bound seen in this cycle, or 0 when none is known.
-	Rate float64 `json:"rate,omitempty"`
 }
 
-// Reading is a window's utilization as reported on one response.
+// Reading is a window's utilization as reported on one response. At is when the
+// request started: upstream takes the reading no earlier than that.
 type Reading struct {
-	Start   int64   `json:"start"`
-	End     int64   `json:"end"`
+	At      int64   `json:"at"`
 	Percent float64 `json:"percent"`
+}
+
+// Measurement is the growth measured over a cycle's measured intervals, and the cost of
+// the requests in them.
+type Measurement struct {
+	ResetAt int64   `json:"reset_at"`
+	Percent float64 `json:"percent"`
+	Cost    float64 `json:"cost"`
 }
 
 // Ledger is not safe for concurrent use; the plugin serializes access.
 type Ledger struct {
 	settings Settings
 	state    *State
+	cache    map[string]*attribution
 }
 
-// New returns a ledger over state, which may be nil for an empty one.
+// New returns a ledger over state, which may be nil for an empty one. A state of another
+// version is dropped.
 func New(settings Settings, state *State) *Ledger {
-	if state == nil {
-		state = &State{}
+	if state == nil || state.Version != StateVersion {
+		state = &State{Version: StateVersion}
 	}
 	if state.Accounts == nil {
 		state.Accounts = map[string]*Account{}
@@ -120,7 +122,7 @@ func (l *Ledger) Record(usage Usage) {
 			// Accounts without windows, such as API keys, have nothing to share.
 			return
 		}
-		account = &Account{Windows: map[string]*WindowState{}}
+		account = &Account{}
 		l.state.Accounts[usage.Auth] = account
 	}
 	if account.Windows == nil {
@@ -133,7 +135,7 @@ func (l *Ledger) Record(usage Usage) {
 	for _, window := range usage.Windows {
 		state := account.Windows[window.Name]
 		if state == nil {
-			state = &WindowState{Cycles: map[int64]*Cycle{}}
+			state = &WindowState{}
 			account.Windows[window.Name] = state
 		}
 		if state.Cycles == nil {
@@ -145,99 +147,68 @@ func (l *Ledger) Record(usage Usage) {
 			cycle = &Cycle{}
 			state.Cycles[window.ResetAt] = cycle
 		}
-		cycle.Quantum = math.Max(cycle.Quantum, window.Quantum)
-		reading := Reading{Start: start, End: end, Percent: window.Percent}
-		l.updateRate(account, cycle, reading)
-		cycle.Latest = reading.Percent
-		if !hasValue(cycle.Readings, reading.Percent) {
-			cycle.Readings = append(cycle.Readings, reading)
-		}
+		cycle.Quantum = max(cycle.Quantum, window.Quantum)
+		cycle.Readings = append(cycle.Readings, Reading{At: start, Percent: window.Percent})
 	}
+	l.cache = nil
 	l.prune(usage.End)
 }
 
-// updateRate tightens the cycle's rate bound with every pair that ends at reading b.
-func (l *Ledger) updateRate(account *Account, cycle *Cycle, b Reading) {
-	cutoff := b.Start - l.settings.Settle.Milliseconds()
-	for _, a := range cycle.Readings {
-		delta := b.Percent - a.Percent
-		if a.End >= b.Start || delta < l.settings.MinSteps*cycle.Quantum {
-			continue
-		}
-		cost := 0.0
-		for _, request := range account.Requests {
-			if request.Start > a.End && request.End < cutoff {
-				cost += request.Cost
-			}
-		}
-		if cost <= 0 {
-			continue
-		}
-		rate := (delta + cycle.Quantum) / cost
-		if cycle.Rate == 0 || rate < cycle.Rate {
-			cycle.Rate = rate
-		}
-	}
-}
-
-func hasValue(readings []Reading, percent float64) bool {
-	for _, reading := range readings {
-		if reading.Percent == percent {
-			return true
-		}
-	}
-	return false
-}
-
+// prune moves ended cycles into their window's history, and drops history older than the
+// lookback and requests older than every current cycle.
 func (l *Ledger) prune(now time.Time) {
-	horizon := now.Add(-l.settings.Lookback)
+	nowMs := now.UnixMilli()
+	horizon := now.Add(-l.settings.Lookback).Unix()
 	for _, account := range l.state.Accounts {
+		longest := int64(7 * 24 * 3600)
+		for _, window := range account.Windows {
+			longest = max(longest, window.LengthSeconds)
+			for resetAt, cycle := range window.Cycles {
+				if resetAt*1000 > nowMs {
+					continue
+				}
+				result := l.attribute(account, window, resetAt, cycle)
+				window.History = append(window.History, Measurement{ResetAt: resetAt, Percent: result.measured, Cost: result.measuredCost})
+				delete(window.Cycles, resetAt)
+				l.cache = nil
+			}
+			kept := window.History[:0]
+			for _, measurement := range window.History {
+				if measurement.ResetAt >= horizon {
+					kept = append(kept, measurement)
+				}
+			}
+			window.History = kept
+		}
+		cutoff := nowMs - (longest+3600)*1000
 		kept := account.Requests[:0]
 		for _, request := range account.Requests {
-			if request.End >= horizon.UnixMilli() {
+			if request.End >= cutoff {
 				kept = append(kept, request)
 			}
 		}
 		account.Requests = kept
-		for _, window := range account.Windows {
-			for resetAt := range window.Cycles {
-				if resetAt < horizon.Unix() {
-					delete(window.Cycles, resetAt)
-				}
-			}
-		}
 	}
 }
 
-// Rate returns the current rate bound for an account window, or 0 when none is known.
-func (l *Ledger) Rate(auth, window string, now time.Time) float64 {
-	account := l.state.Accounts[auth]
-	if account == nil || account.Windows[window] == nil {
-		return 0
-	}
-	horizon := now.Add(-l.settings.Lookback).Unix()
-	rate := 0.0
-	for resetAt, cycle := range account.Windows[window].Cycles {
-		if resetAt < horizon || cycle.Rate == 0 {
-			continue
-		}
-		if rate == 0 || cycle.Rate < rate {
-			rate = cycle.Rate
-		}
-	}
-	return rate
-}
-
-// Share is a key's estimated use of one account window's current cycle.
+// Share is a key's use of one account window's current cycle.
 type Share struct {
 	Auth    string
 	Window  string
 	ResetAt time.Time
-	// Percent is the key's estimated share, in percentage points of the window.
+	// Percent is the key's share, in percentage points of the window: Measured plus
+	// Estimated.
 	Percent float64
-	// Total is the window's reported utilization at the latest reading.
+	// Measured is the growth the key caused in measured intervals.
+	Measured float64
+	// Estimated is charged at the window's rate, for requests around long idle stretches
+	// and requests no reading covers yet.
+	Estimated float64
+	// Total is the window's reported utilization.
 	Total float64
-	// Calibrated is false until the account window has a rate bound.
+	// Outside is the growth no proxy request caused: use outside the proxy.
+	Outside float64
+	// Calibrated is true when the window has a rate for estimates.
 	Calibrated bool
 }
 
@@ -259,24 +230,35 @@ func (l *Ledger) Shares(key, auth string, now time.Time) []Share {
 		if cycle == nil {
 			continue
 		}
-		cycleStart := (resetAt - window.LengthSeconds) * 1000
-		cost := 0.0
-		for _, request := range account.Requests {
-			if request.Key == key && request.Start >= cycleStart {
-				cost += request.Cost
-			}
-		}
-		rate := l.Rate(auth, name, now)
-		shares = append(shares, Share{
+		result := l.cached(auth, name, account, window, resetAt, cycle)
+		share := Share{
 			Auth:       auth,
 			Window:     name,
 			ResetAt:    time.Unix(resetAt, 0),
-			Percent:    cost * rate,
-			Total:      cycle.Latest,
-			Calibrated: rate > 0,
-		})
+			Total:      result.total,
+			Outside:    result.outside,
+			Calibrated: result.rate > 0,
+		}
+		if charge := result.keys[key]; charge != nil {
+			share.Measured, share.Estimated = charge.measured, charge.estimated
+		}
+		share.Percent = share.Measured + share.Estimated
+		shares = append(shares, share)
 	}
 	return shares
+}
+
+func (l *Ledger) cached(auth, name string, account *Account, window *WindowState, resetAt int64, cycle *Cycle) *attribution {
+	id := auth + "\x00" + name + "\x00" + strconv.FormatInt(resetAt, 10)
+	if result := l.cache[id]; result != nil {
+		return result
+	}
+	if l.cache == nil {
+		l.cache = map[string]*attribution{}
+	}
+	result := l.attribute(account, window, resetAt, cycle)
+	l.cache[id] = result
+	return result
 }
 
 // currentCycle returns the latest cycle that has not reset yet.
@@ -309,7 +291,7 @@ func (l *Ledger) Exhausted(key, auth string, now time.Time, capFor func(window s
 	var exhausted []Share
 	for _, share := range l.Shares(key, auth, now) {
 		limit := capFor(share.Window)
-		if limit >= 0 && share.Calibrated && share.Percent >= limit {
+		if limit >= 0 && share.Percent >= limit {
 			exhausted = append(exhausted, share)
 		}
 	}
