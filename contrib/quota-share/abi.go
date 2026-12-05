@@ -13,11 +13,13 @@ const (
 	abiVersion    = 1
 	schemaVersion = 11
 
-	methodPluginRegister    = "plugin.register"
-	methodPluginReconfigure = "plugin.reconfigure"
-	methodPluginShutdown    = "plugin.shutdown"
-	methodUsageHandle       = "usage.handle"
-	methodSchedulerPick     = "scheduler.pick"
+	methodPluginRegister     = "plugin.register"
+	methodPluginReconfigure  = "plugin.reconfigure"
+	methodPluginShutdown     = "plugin.shutdown"
+	methodUsageHandle        = "usage.handle"
+	methodSchedulerPick      = "scheduler.pick"
+	methodManagementRegister = "management.register"
+	methodManagementHandle   = "management.handle"
 )
 
 // usageRecord is pluginapi.UsageRecord.
@@ -83,6 +85,31 @@ type metadata struct {
 }
 
 type capabilities struct {
-	Scheduler   bool `json:"scheduler"`
-	UsagePlugin bool `json:"usage_plugin"`
+	Scheduler     bool `json:"scheduler"`
+	UsagePlugin   bool `json:"usage_plugin"`
+	ManagementAPI bool `json:"management_api"`
+}
+
+// managementRegistration is the plugin side of pluginapi.ManagementRegistrationResponse.
+type managementRegistration struct {
+	Resources []resourceRoute `json:"resources,omitempty"`
+}
+
+// resourceRoute is pluginapi.ResourceRoute. The host serves it without authentication.
+type resourceRoute struct {
+	Path string
+}
+
+// managementRequest is pluginapi.ManagementRequest.
+type managementRequest struct {
+	Method  string
+	Path    string
+	Headers http.Header
+}
+
+// managementResponse is pluginapi.ManagementResponse.
+type managementResponse struct {
+	StatusCode int
+	Headers    http.Header
+	Body       []byte
 }

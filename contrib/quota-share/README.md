@@ -67,6 +67,34 @@ The state and status files default to `$XDG_STATE_HOME/cli-proxy-api-quota-share
 them out of the proxy's auth directory, which treats every JSON file there as a credential.
 `status.json` shows each key's share per account window: measured, estimated, the cap,\nand the growth from use outside the proxy.
 
+## Quota endpoint
+
+`GET /v0/resource/plugins/quota-share/quota` with `Authorization: Bearer <key>` shows a
+limited key its own quota, so it can see when it will be stopped. Only the keys under
+`keys` are accepted; any other token gets `401`. The response is T3 Code's HTTP quota
+source format, so the key's owner can add the URL in T3 Code under Usage, Add HTTP source,
+with the key as the bearer token:
+
+```json
+{
+  "version": 1,
+  "accounts": [
+    {
+      "id": "account-63defd47665b",
+      "label": "Claude",
+      "windows": [
+        { "id": "7d", "kind": "weekly", "label": "Weekly", "usedPercent": 12.5, "resetsAt": "2026-12-08T01:00:00Z" }
+      ]
+    }
+  ]
+}
+```
+
+`usedPercent` is how much of the key's allowance in the window is gone. The allowance is the
+rest of its cap, or the rest of the whole window when other use leaves less than that. A
+window without a cap reports the window's utilization. Account IDs are hashes of the auth
+IDs, which carry account emails.
+
 ## Build
 
 ```bash

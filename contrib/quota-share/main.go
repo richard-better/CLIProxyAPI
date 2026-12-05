@@ -42,7 +42,7 @@ import (
 	"unsafe"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 var (
 	instance    = newPlugin()
@@ -140,8 +140,16 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 				Author:           "richard-better",
 				GitHubRepository: "https://github.com/richard-better/CLIProxyAPI",
 			},
-			Capabilities: capabilities{Scheduler: true, UsagePlugin: true},
+			Capabilities: capabilities{Scheduler: true, UsagePlugin: true, ManagementAPI: true},
 		})
+	case methodManagementRegister:
+		return okEnvelope(managementRegistration{Resources: []resourceRoute{{Path: quotaPath}}})
+	case methodManagementHandle:
+		var req managementRequest
+		if err := json.Unmarshal(request, &req); err != nil {
+			return nil, err
+		}
+		return okEnvelope(instance.serveQuota(req))
 	case methodPluginShutdown:
 		instance.flush()
 		return okEnvelope(struct{}{})
